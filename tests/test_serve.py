@@ -5,14 +5,15 @@ import subprocess
 import sys
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import sentry_sdk
 from fastapi.testclient import TestClient
 from sentry_sdk.transport import Transport
 
+from maestro_worker_python import health as health_module
 from maestro_worker_python.config import settings
-from maestro_worker_python.health import collect_health_metadata
 from maestro_worker_python.response import WorkerResponse
 
 
@@ -103,6 +104,8 @@ def _import_serve(monkeypatch: pytest.MonkeyPatch, worker_path: Path):
     monkeypatch.setattr(settings, "sentry_dsn", None)
     monkeypatch.setattr(settings, "enable_json_logging", False)
     sys.modules.pop("maestro_worker_python.serve", None)
+    # The host metadata cache outlives a test, and each test brings its own settings.
+    health_module._get_host_metadata.cache_clear()
     return importlib.import_module("maestro_worker_python.serve")
 
 
@@ -218,11 +221,72 @@ def test_sentry_events_carry_the_worker_identity_from_a_worker_thread(tmp_path, 
     (event,) = sentry_events
     # The release must stay the value /health reports for the same process.
     assert event["release"] == "d41d8cd98f00b204"
-    assert collect_health_metadata()["worker"]["version"] == "d41d8cd98f00b204"
+    assert health_module.collect_health_metadata()["worker"]["version"] == "d41d8cd98f00b204"
     assert event["tags"]["worker"] == "dmx-bass-xl-a"
     # Grouping is per worker, so one family base cannot collapse the fleet into
     # a single issue.
     assert event["fingerprint"] == ["{{ default }}", "dmx-bass-xl-a"]
+
+
+def test_sentry_events_carry_the_known_runtime_identity_values(tmp_path, monkeypatch, sentry_events):
+    identity = {"gpu_model": "NVIDIA L4", "gpu_mps_active_thread_percentage": 25, "gpu_mig_slice_count": None}
+    monkeypatch.setattr(health_module, "get_runtime_identity", lambda: identity)
+    worker_path = tmp_path / "worker.py"
+    worker_path.write_text("class MoisesWorker:\n    pass\n")
+
+    _import_serve(monkeypatch, worker_path)
+    sentry_sdk.capture_message("boom")
+    sentry_sdk.flush()
+
+    (event,) = sentry_events
+    assert event["tags"]["gpu_model"] == "NVIDIA L4"
+    assert event["tags"]["gpu_mps_active_thread_percentage"] == "25"
+    assert "gpu_mig_slice_count" not in event["tags"]
+
+
+def test_sentry_tags_the_visible_sms_once_the_worker_initializes_cuda_after_startup(
+    tmp_path, monkeypatch, sentry_events
+):
+    monkeypatch.setenv("CUDA_MPS_ACTIVE_THREAD_PERCENTAGE", "25")
+    cuda_initialized = False
+    torch = SimpleNamespace(
+        version=SimpleNamespace(cuda="12.4"),
+        cuda=SimpleNamespace(
+            is_initialized=lambda: cuda_initialized,
+            current_device=lambda: 0,
+            get_device_properties=lambda _device: SimpleNamespace(multi_processor_count=15),
+        ),
+    )
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    worker_path = tmp_path / "worker.py"
+    worker_path.write_text("class MoisesWorker:\n    pass\n")
+
+    _import_serve(monkeypatch, worker_path)
+    sentry_sdk.capture_message("before CUDA")
+    cuda_initialized = True
+    sentry_sdk.capture_message("after CUDA")
+    sentry_sdk.flush()
+
+    before, after = sentry_events
+    assert "gpu_mps_observed_sm_count" not in before["tags"]
+    assert after["tags"]["gpu_mps_observed_sm_count"] == "15"
+
+
+def test_sentry_still_sends_an_event_when_the_runtime_identity_cannot_be_read(tmp_path, monkeypatch, sentry_events):
+    def unreadable():
+        raise RuntimeError("probe failed")
+
+    monkeypatch.setattr(settings, "worker_name", "worker-a")
+    monkeypatch.setattr(health_module, "get_runtime_identity", unreadable)
+    worker_path = tmp_path / "worker.py"
+    worker_path.write_text("class MoisesWorker:\n    pass\n")
+
+    _import_serve(monkeypatch, worker_path)
+    sentry_sdk.capture_message("boom")
+    sentry_sdk.flush()
+
+    (event,) = sentry_events
+    assert event["tags"] == {"worker": "worker-a"}
 
 
 def test_sentry_keeps_its_own_release_discovery_when_identity_is_unset(tmp_path, monkeypatch):

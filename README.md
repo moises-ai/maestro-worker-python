@@ -115,6 +115,13 @@ fingerprint, so each worker gets its own issues instead of workers built on a
 shared base collapsing into one. With `WORKER_VERSION` unset the SDK falls back
 to its own release discovery.
 
+`get_runtime_identity()` in `maestro_worker_python.health` flattens the GPU
+metadata below to one scalar per key, for a worker to add to its own
+per-request logs. The server tags each Sentry event with those same keys, read
+when the event is sent and leaving out unknown values, so errors can be
+filtered by the GPU and share that raised them. A value the worker's framework
+reports only after it initializes the GPU is tagged from then on.
+
 `nvidia_driver_version` is the host driver,
 `driver_supported_version` is the newest CUDA version it supports, and
 `torch_build_version` is the toolkit version used to build an already-imported

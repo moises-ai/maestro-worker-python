@@ -18,7 +18,7 @@ from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
 from .config import settings
-from .health import get_health_metadata
+from .health import get_health_metadata, get_runtime_identity
 from .kill_process import kill_child_processes, terminate_current_process
 from .load_worker import load_worker
 from .response import FatalWorkerError, ValidationError, WorkerResponse
@@ -33,6 +33,23 @@ def filter_transactions(event, hint):
     return event
 
 
+def tag_runtime_identity(event, hint):
+    """Tag an event with the known runtime identity values.
+
+    Best-effort, because a raising before_send makes the SDK drop the event.
+    """
+    try:
+        identity = get_runtime_identity()
+    except Exception:
+        logging.warning("Could not read the runtime identity; the event is sent untagged", exc_info=True)
+        return event
+    tags = event.setdefault("tags", {})
+    for tag, value in identity.items():
+        if value is not None:
+            tags.setdefault(tag, str(value))
+    return event
+
+
 sentry_sdk.init(
     dsn=settings.sentry_dsn,
     # Same value /health reports; unset falls back to SENTRY_RELEASE / VCS discovery.
@@ -40,6 +57,7 @@ sentry_sdk.init(
     traces_sample_rate=settings.sentry_traces_sample_rate,
     sample_rate=settings.sentry_errors_sample_rate,
     environment=settings.environment,
+    before_send=tag_runtime_identity,
     before_send_transaction=filter_transactions,
 )
 

@@ -270,3 +270,35 @@ def collect_health_metadata() -> dict[str, Any]:
 def get_health_metadata() -> dict[str, Any]:
     """Return cached host metadata plus current process-local metadata."""
     return _with_process_metadata(_get_host_metadata())
+
+
+def _distinct_joined(values: list[Any]) -> str | None:
+    distinct = list(dict.fromkeys(value for value in values if value is not None))
+    return ", ".join(distinct) if distinct else None
+
+
+def _runtime_identity(metadata: dict[str, Any]) -> dict[str, str | int | None]:
+    # Keys double as Sentry tag keys, which Sentry drops past 32 characters.
+    hardware = metadata["hardware"]
+    partitioning = hardware["partitioning"] or {}
+    method = partitioning.get("method")
+    mig_partitions = partitioning.get("visible_partitions") or []
+    return {
+        "gpu_model": _distinct_joined([gpu["model"] for gpu in hardware["gpus"]]),
+        "gpu_sm_version": _distinct_joined([gpu["sm_version"] for gpu in hardware["gpus"]]),
+        "gpu_partitioning": method,
+        "gpu_mps_active_thread_percentage": partitioning.get("configured_active_thread_percentage"),
+        "gpu_mps_pinned_mem_limit": partitioning.get("configured_pinned_device_memory_limit"),
+        "gpu_mps_observed_sm_count": partitioning.get("observed_sm_count"),
+        # GPU-instance slices of the one visible partition, the usual container; with
+        # several, no single size describes the process, so it stays unknown.
+        "gpu_mig_slice_count": mig_partitions[0]["gpu_instance_slice_count"] if len(mig_partitions) == 1 else None,
+    }
+
+
+def get_runtime_identity() -> dict[str, str | int | None]:
+    """The GPU serving this process, flattened from ``get_health_metadata()`` to one scalar per key.
+
+    Every key is present; an unknown value is ``None``.
+    """
+    return _runtime_identity(get_health_metadata())

@@ -308,3 +308,65 @@ def test_cached_health_refreshes_torch_metadata_without_reprobing_host(monkeypat
     assert second["hardware"]["partitioning"]["observed_sm_count"] == 30
     assert nvml_host == ["init", "shutdown"]
     health._get_host_metadata.cache_clear()
+
+
+def _gpus(monkeypatch, *gpus: tuple[str, tuple[int, int]]):
+    """Make NVML report one device per (model, compute capability), with no MIG children."""
+    monkeypatch.setattr(health.pynvml, "nvmlDeviceGetCount", lambda: len(gpus))
+    monkeypatch.setattr(health.pynvml, "nvmlDeviceGetHandleByIndex", lambda index: index)
+    monkeypatch.setattr(health.pynvml, "nvmlDeviceGetName", lambda index: gpus[index][0])
+    monkeypatch.setattr(health.pynvml, "nvmlDeviceGetCudaComputeCapability", lambda index: gpus[index][1])
+    monkeypatch.setattr(health.pynvml, "nvmlDeviceGetMaxMigDeviceCount", lambda _index: 0)
+
+
+def test_runtime_identity_flattens_an_mps_client(monkeypatch, nvml_host):
+    _gpus(monkeypatch, ("NVIDIA L4", (8, 9)))
+    monkeypatch.setenv("CUDA_MPS_ACTIVE_THREAD_PERCENTAGE", "25")
+    monkeypatch.setenv("CUDA_MPS_PINNED_DEVICE_MEM_LIMIT", "0=5000M")
+    monkeypatch.setitem(sys.modules, "torch", _initialized_torch(sm_count=15))
+
+    assert health._runtime_identity(health.collect_health_metadata()) == {
+        "gpu_model": "NVIDIA L4",
+        "gpu_sm_version": "sm_89",
+        "gpu_partitioning": "mps",
+        "gpu_mps_active_thread_percentage": 25,
+        "gpu_mps_pinned_mem_limit": "0=5000M",
+        "gpu_mps_observed_sm_count": 15,
+        "gpu_mig_slice_count": None,
+    }
+
+
+def test_runtime_identity_reports_the_size_of_the_one_visible_mig_partition(monkeypatch, nvml_host):
+    _gpus(monkeypatch, ("NVIDIA H100 MIG 3g.40gb", (9, 0)))
+    monkeypatch.setattr(health.pynvml, "nvmlDeviceIsMigDeviceHandle", lambda _device: True)
+    monkeypatch.setattr(
+        health.pynvml,
+        "nvmlDeviceGetAttributes",
+        lambda _device: SimpleNamespace(gpuInstanceSliceCount=3, computeInstanceSliceCount=3, memorySizeMB=40192),
+    )
+
+    identity = health._runtime_identity(health.collect_health_metadata())
+
+    assert identity["gpu_partitioning"] == "mig"
+    assert identity["gpu_mig_slice_count"] == 3
+
+
+def test_runtime_identity_joins_distinct_models_of_several_gpus(monkeypatch, nvml_host):
+    _gpus(monkeypatch, ("NVIDIA L4", (8, 9)), ("NVIDIA L4", (8, 9)), ("NVIDIA A100", (8, 0)))
+
+    identity = health._runtime_identity(health.collect_health_metadata())
+
+    assert identity["gpu_model"] == "NVIDIA L4, NVIDIA A100"
+    assert identity["gpu_sm_version"] == "sm_89, sm_80"
+
+
+def test_runtime_identity_of_a_cpu_host_keeps_every_key_unknown(monkeypatch, nvml_host):
+    identity = health._runtime_identity(health.collect_health_metadata())
+
+    assert set(identity.values()) == {None}
+
+
+def test_runtime_identity_keys_fit_sentrys_tag_key_limit(monkeypatch, nvml_host):
+    identity = health._runtime_identity(health.collect_health_metadata())
+
+    assert max(len(key) for key in identity) <= 32
